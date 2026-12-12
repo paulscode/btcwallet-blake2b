@@ -274,6 +274,11 @@ func (w *Wallet) connectBlock(dbtx walletdb.ReadWriteTx, b wtxmgr.BlockMeta) err
 	//
 	// TODO: move all notifications outside of the database transaction.
 	w.NtfnServer.notifyAttachedBlock(dbtx, &b)
+
+	// Once the chain may have passed the RDTS expiry, find where the long
+	// coinbase maturity ended. Returns at once.
+	w.refreshCoinbaseMaturityEnd(b.Height, b.Time)
+
 	return nil
 }
 
@@ -284,6 +289,10 @@ func (w *Wallet) disconnectBlock(dbtx walletdb.ReadWriteTx,
 
 	addrmgrNs := dbtx.ReadWriteBucket(waddrmgrNamespaceKey)
 	txmgrNs := dbtx.ReadWriteBucket(wtxmgrNamespaceKey)
+
+	// A reorg may move where the long coinbase maturity ended: hold every
+	// coinbase to the long depth until it is found again.
+	w.coinbaseEnd.forget()
 
 	// A stale sync tip must not override a newer block in the store.
 	storedHash, err := w.TxStore.BlockHash(txmgrNs, b.Height)

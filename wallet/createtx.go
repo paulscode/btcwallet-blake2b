@@ -378,7 +378,7 @@ func (w *Wallet) findEligibleOutputs(dbtx walletdb.ReadTx,
 			continue
 		}
 		if output.FromCoinBase {
-			target := coinbaseMaturity(w.chainParams, output.Height)
+			target := w.CoinbaseMaturity(output.Height)
 			if !hasMinConfs(target, output.Height, bs.Height) {
 				continue
 			}
