@@ -165,6 +165,24 @@ func TestCoinbaseMaturityAfterRdts(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond)
 	require.EqualValues(t, math.MaxInt32, slow.coinbaseEnd.endHeight())
 
+	// A block that arrives during a search a reorg then overtakes gets a
+	// search of its own when that one ends, rather than waiting for the
+	// next block.
+	release2 := make(chan struct{})
+	stalled2 := &stallingChain{timedChain{&mockChainClient{}, times},
+		release2}
+	again := &Wallet{chainParams: &params, chainClient: stalled2,
+		quit: make(chan struct{})}
+	again.refreshCoinbaseMaturityEnd(250, time.Unix(times[250], 0))
+	require.Eventually(t, again.coinbaseEnd.searching.Load,
+		5*time.Second, time.Millisecond)
+	again.coinbaseEnd.forget()
+	again.refreshCoinbaseMaturityEnd(251, time.Unix(times[251], 0))
+	close(release2)
+	require.Eventually(t, func() bool {
+		return again.coinbaseEnd.endHeight() == 106
+	}, 5*time.Second, 10*time.Millisecond)
+
 	// No end on a network without the rule.
 	plain := &Wallet{chainParams: &chaincfg.RegressionNetParams,
 		chainClient: &timedChain{&mockChainClient{}, times},

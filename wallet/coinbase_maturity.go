@@ -79,6 +79,14 @@ type coinbaseMaturityEnd struct {
 	generation uint64
 
 	searching atomic.Bool
+
+	// again asks a running search to be followed by another, from the tip
+	// of a block that arrived while it ran (againTip, againTime, with mu
+	// held): a search a reorg overtakes stores nothing, and the end would
+	// otherwise stay unknown until the next block.
+	again     atomic.Bool
+	againTip  int32
+	againTime time.Time
 }
 
 func (c *coinbaseMaturityEnd) endHeight() int32 {
@@ -126,8 +134,11 @@ func (c *coinbaseMaturityEnd) store(generation uint64, end int32,
 
 // checkAnchor forgets the end height when the wallet's own block before it
 // is not the one it was found after: blockHash returns the wallet's block
-// hash at a height. A wallet that keeps no hash there (one created after it)
-// keeps the end height; disconnected blocks and rollbacks still drop it.
+// hash at a height. The wallet keeps hashes only for its last MaxReorgDepth
+// blocks and from its birthday, so a while after the end, or in a wallet
+// born after it, there is no hash to compare and the end height is kept;
+// disconnected blocks and rollbacks still drop it, and a chain switch deeper
+// than that window is one syncWithChain can't follow either.
 func (c *coinbaseMaturityEnd) checkAnchor(
 	blockHash func(height int32) (*chainhash.Hash, error)) {
 
@@ -170,14 +181,30 @@ func (w *Wallet) refreshCoinbaseMaturityEnd(tip int32, tipTime time.Time) {
 		return
 	}
 	if !c.searching.CompareAndSwap(false, true) {
+		c.mu.Lock()
+		c.againTip, c.againTime = tip, tipTime
+		c.mu.Unlock()
+		c.again.Store(true)
 		return
 	}
+	c.again.Store(false)
 	generation := c.currentGeneration()
 
 	// Not tied to the wallet's wait group: a chain backend that stops
 	// answering must not hold up the wallet's shutdown.
 	go func() {
-		defer c.searching.Store(false)
+		defer func() {
+			c.searching.Store(false)
+
+			// A block came in meanwhile: look again from its
+			// tip.
+			if c.again.Swap(false) {
+				c.mu.Lock()
+				tip, tipTime := c.againTip, c.againTime
+				c.mu.Unlock()
+				w.refreshCoinbaseMaturityEnd(tip, tipTime)
+			}
+		}()
 
 		end, err := params.CoinbaseMaturityEndHeight(
 			tip, func(height int32) (time.Time, error) {
