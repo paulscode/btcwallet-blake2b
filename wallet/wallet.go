@@ -128,7 +128,11 @@ type Wallet struct {
 	Manager *waddrmgr.Manager
 	TxStore *wtxmgr.Store
 
-	chainClient        chain.Interface
+	chainClient chain.Interface
+
+	// coinbaseEnd is where the long coinbase maturity ended on the chain
+	// the wallet follows, once found (coinbase_maturity.go).
+	coinbaseEnd        coinbaseMaturityEnd
 	chainClientLock    sync.Mutex
 	chainClientSynced  bool
 	chainClientSyncMtx sync.Mutex
@@ -242,6 +246,10 @@ func (w *Wallet) SynchronizeRPC(chainClient chain.Interface) {
 	go w.rescanBatchHandler()
 	go w.rescanProgressHandler()
 	go w.rescanRPCHandler()
+
+	// Where the long coinbase maturity ended, if the chain is past it.
+	synced := w.Manager.SyncedTo()
+	w.refreshCoinbaseMaturityEnd(synced.Height, synced.Timestamp)
 }
 
 // requireChainClient marks that a wallet method can only be completed when the
@@ -531,6 +539,10 @@ func (w *Wallet) syncWithChain(birthdayStamp *waddrmgr.BlockStamp) error {
 				return err
 			}
 		}
+
+		// The chain moved under the wallet: where the long coinbase
+		// maturity ended is found again.
+		w.coinbaseEnd.forget()
 
 		// Finally, we'll roll back our transaction store to reflect the
 		// stale state. `Rollback` unconfirms transactions at and beyond
@@ -1717,7 +1729,7 @@ func (w *Wallet) CalculateAccountBalances(account uint32, confirms int32) (Balan
 
 			bals.Total += output.Amount
 			if output.FromCoinBase && !hasMinConfs(
-				coinbaseMaturity(w.chainParams, output.Height),
+				w.CoinbaseMaturity(output.Height),
 				output.Height, syncBlock.Height,
 			) {
 
@@ -2778,7 +2790,7 @@ func (w *Wallet) AccountBalances(scope waddrmgr.KeyScope,
 			}
 
 			if output.FromCoinBase && !hasMinConfs(
-				coinbaseMaturity(w.ChainParams(), output.Height),
+				w.CoinbaseMaturity(output.Height),
 				output.Height, syncBlock.Height,
 			) {
 
@@ -2881,9 +2893,7 @@ func (w *Wallet) ListUnspent(minconf, maxconf int32,
 
 			// Only mature coinbase outputs are included.
 			if output.FromCoinBase {
-				target := coinbaseMaturity(
-					w.ChainParams(), output.Height,
-				)
+				target := w.CoinbaseMaturity(output.Height)
 				if !hasMinConfs(
 					target, output.Height, syncBlock.Height,
 				) {
