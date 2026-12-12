@@ -156,12 +156,12 @@ func TestCoinbaseMaturityAfterRdts(t *testing.T) {
 	slow := &Wallet{chainParams: &params, chainClient: stalled,
 		quit: make(chan struct{})}
 	slow.refreshCoinbaseMaturityEnd(250, time.Unix(times[250], 0))
-	require.Eventually(t, slow.coinbaseEnd.searching.Load,
+	require.Eventually(t, slow.coinbaseEnd.isSearching,
 		5*time.Second, time.Millisecond)
 	slow.coinbaseEnd.forget()
 	close(release)
 	require.Eventually(t, func() bool {
-		return !slow.coinbaseEnd.searching.Load()
+		return !slow.coinbaseEnd.isSearching()
 	}, 5*time.Second, 10*time.Millisecond)
 	require.EqualValues(t, math.MaxInt32, slow.coinbaseEnd.endHeight())
 
@@ -174,7 +174,7 @@ func TestCoinbaseMaturityAfterRdts(t *testing.T) {
 	again := &Wallet{chainParams: &params, chainClient: stalled2,
 		quit: make(chan struct{})}
 	again.refreshCoinbaseMaturityEnd(250, time.Unix(times[250], 0))
-	require.Eventually(t, again.coinbaseEnd.searching.Load,
+	require.Eventually(t, again.coinbaseEnd.isSearching,
 		5*time.Second, time.Millisecond)
 	again.coinbaseEnd.forget()
 	again.refreshCoinbaseMaturityEnd(251, time.Unix(times[251], 0))

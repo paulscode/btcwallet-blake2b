@@ -78,15 +78,52 @@ type coinbaseMaturityEnd struct {
 	// one doesn't store what it found.
 	generation uint64
 
-	searching atomic.Bool
-
-	// again asks a running search to be followed by another, from the tip
-	// of a block that arrived while it ran (againTip, againTime, with mu
-	// held): a search a reorg overtakes stores nothing, and the end would
-	// otherwise stay unknown until the next block.
-	again     atomic.Bool
+	// searching is set while a search runs (with mu held). again asks it
+	// to be followed by another, from the tip of a block that arrived
+	// meanwhile (againTip, againTime): a search a reorg overtakes stores
+	// nothing, and the end would otherwise stay unknown until the next
+	// block. One lock for all of them, so no request is lost between a
+	// search ending and a block arriving.
+	searching bool
+	again     bool
 	againTip  int32
 	againTime time.Time
+}
+
+// begin starts a search unless one is running, in which case it asks for
+// another from this tip once that one ends. It reports whether to search.
+func (c *coinbaseMaturityEnd) begin(tip int32, tipTime time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.searching {
+		c.again, c.againTip, c.againTime = true, tip, tipTime
+		return false
+	}
+	c.searching = true
+
+	return true
+}
+
+// finish ends a search, and returns the tip to search from again if a block
+// asked meanwhile.
+func (c *coinbaseMaturityEnd) finish() (int32, time.Time, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.searching = false
+	again := c.again
+	c.again = false
+
+	return c.againTip, c.againTime, again
+}
+
+// isSearching reports whether a search is running.
+func (c *coinbaseMaturityEnd) isSearching() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.searching
 }
 
 func (c *coinbaseMaturityEnd) endHeight() int32 {
@@ -180,28 +217,18 @@ func (w *Wallet) refreshCoinbaseMaturityEnd(tip int32, tipTime time.Time) {
 	if err != nil {
 		return
 	}
-	if !c.searching.CompareAndSwap(false, true) {
-		c.mu.Lock()
-		c.againTip, c.againTime = tip, tipTime
-		c.mu.Unlock()
-		c.again.Store(true)
+	if !c.begin(tip, tipTime) {
 		return
 	}
-	c.again.Store(false)
 	generation := c.currentGeneration()
 
 	// Not tied to the wallet's wait group: a chain backend that stops
 	// answering must not hold up the wallet's shutdown.
 	go func() {
 		defer func() {
-			c.searching.Store(false)
-
 			// A block came in meanwhile: look again from its
 			// tip.
-			if c.again.Swap(false) {
-				c.mu.Lock()
-				tip, tipTime := c.againTip, c.againTime
-				c.mu.Unlock()
+			if tip, tipTime, again := c.finish(); again {
 				w.refreshCoinbaseMaturityEnd(tip, tipTime)
 			}
 		}()
