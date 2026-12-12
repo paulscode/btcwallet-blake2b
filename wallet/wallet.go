@@ -540,6 +540,10 @@ func (w *Wallet) syncWithChain(birthdayStamp *waddrmgr.BlockStamp) error {
 			}
 		}
 
+		// The chain moved under the wallet: where the long coinbase
+		// maturity ended is found again.
+		w.coinbaseEnd.forget()
+
 		// Finally, we'll roll back our transaction store to reflect the
 		// stale state. `Rollback` unconfirms transactions at and beyond
 		// the passed height, so add one to the new synced-to height to

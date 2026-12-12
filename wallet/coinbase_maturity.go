@@ -3,10 +3,12 @@ package wallet
 import (
 	"math"
 	"sort"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcwallet/chain"
 )
 
@@ -56,15 +58,25 @@ func (w *Wallet) CoinbaseMaturity(height int32) int32 {
 const maxBlockTimeAhead = 2 * time.Hour
 
 // coinbaseMaturityEnd caches the end height of the long coinbase maturity on
-// the chain the wallet follows. Zero means not known, which every reader takes
-// as not reached: the deeper answer, so a wrong or missing value only holds
-// coins longer.
+// the chain the wallet follows, with the hash of the block before it. Zero
+// means not known, which every reader takes as not reached: the deeper
+// answer, so a missing value only holds coins longer.
 type coinbaseMaturityEnd struct {
+	// height is read without the lock on every spendability decision;
+	// it is written only with mu held.
 	height atomic.Int32
 
-	// generation changes with every disconnected block, so a search that
-	// ran across a reorg doesn't store what it found.
-	generation atomic.Uint64
+	mu sync.Mutex
+
+	// anchor is the hash of the block at height-1, the last one whose
+	// parent's median time past was before the expiry, on the chain the
+	// end was found on. A wallet whose own block there differs has moved
+	// to another chain, and the end is found again.
+	anchor chainhash.Hash
+
+	// generation changes with every forget, so a search that ran across
+	// one doesn't store what it found.
+	generation uint64
 
 	searching atomic.Bool
 }
@@ -77,10 +89,60 @@ func (c *coinbaseMaturityEnd) endHeight() int32 {
 	return math.MaxInt32
 }
 
-// forget drops the end height after a reorg; the next block finds it again.
+// forget drops the end height after a reorg or a rollback; a later block
+// finds it again.
 func (c *coinbaseMaturityEnd) forget() {
-	c.generation.Add(1)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.generation++
 	c.height.Store(0)
+}
+
+// currentGeneration returns the generation a search starts in.
+func (c *coinbaseMaturityEnd) currentGeneration() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.generation
+}
+
+// store records an end height found by a search that started in generation,
+// unless something was forgotten since. It reports whether it stored it.
+func (c *coinbaseMaturityEnd) store(generation uint64, end int32,
+	anchor chainhash.Hash) bool {
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.generation != generation || c.height.Load() != 0 {
+		return false
+	}
+	c.anchor = anchor
+	c.height.Store(end)
+
+	return true
+}
+
+// checkAnchor forgets the end height when the wallet's own block before it
+// is not the one it was found after: blockHash returns the wallet's block
+// hash at a height. A wallet that keeps no hash there (one created after it)
+// keeps the end height; disconnected blocks and rollbacks still drop it.
+func (c *coinbaseMaturityEnd) checkAnchor(
+	blockHash func(height int32) (*chainhash.Hash, error)) {
+
+	end := c.height.Load()
+	if end <= 0 {
+		return
+	}
+	c.mu.Lock()
+	anchor := c.anchor
+	c.mu.Unlock()
+
+	hash, err := blockHash(end - 1)
+	if err == nil && hash != nil && *hash != anchor {
+		c.forget()
+	}
 }
 
 // refreshCoinbaseMaturityEnd looks for the end height of the long maturity
@@ -95,12 +157,10 @@ func (w *Wallet) refreshCoinbaseMaturityEnd(tip int32, tipTime time.Time) {
 		return
 	}
 
-	// The tip's median time past is the time of one of the last eleven
-	// blocks, none of which was accepted more than maxBlockTimeAhead
-	// ahead of its time. With the tip's own time this far before the
-	// expiry, a search would almost certainly find nothing, so it waits;
-	// skipping one only keeps coins held longer. This also keeps a resync
-	// of old blocks from searching at each of them.
+	// Wait for a tip whose own time is close to the expiry. Before that
+	// a search would find nothing, and skipping one only keeps coins held
+	// longer. This also keeps a resync of old blocks from searching at
+	// each of them.
 	if tipTime.Add(maxBlockTimeAhead).Before(params.RdtsExpiryTime) {
 		return
 	}
@@ -112,7 +172,7 @@ func (w *Wallet) refreshCoinbaseMaturityEnd(tip int32, tipTime time.Time) {
 	if !c.searching.CompareAndSwap(false, true) {
 		return
 	}
-	generation := c.generation.Load()
+	generation := c.currentGeneration()
 
 	// Not tied to the wallet's wait group: a chain backend that stops
 	// answering must not hold up the wallet's shutdown.
@@ -132,6 +192,10 @@ func (w *Wallet) refreshCoinbaseMaturityEnd(tip int32, tipTime time.Time) {
 		if end == math.MaxInt32 {
 			return
 		}
+		anchor, err := chainClient.GetBlockHash(int64(end - 1))
+		if err != nil {
+			return
+		}
 
 		select {
 		case <-w.quitChan():
@@ -139,11 +203,7 @@ func (w *Wallet) refreshCoinbaseMaturityEnd(tip int32, tipTime time.Time) {
 		default:
 		}
 
-		// Only if no block was disconnected meanwhile.
-		if c.generation.Load() != generation {
-			return
-		}
-		if c.height.CompareAndSwap(0, end) {
+		if c.store(generation, end, *anchor) {
 			log.Infof("RDTS has expired: coinbases mined from "+
 				"block %d on are spendable after %d blocks",
 				end, params.CoinbaseMaturity)

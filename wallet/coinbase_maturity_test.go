@@ -108,6 +108,38 @@ func TestCoinbaseMaturityAfterRdts(t *testing.T) {
 	require.EqualValues(t, 100, w.CoinbaseMaturity(106))
 	require.EqualValues(t, 100, w.CoinbaseMaturity(200))
 
+	// The wallet's own chain still runs through block 105, the one the end
+	// was found after: kept. A different block there: forgotten. No block
+	// recorded there (a wallet born later): kept.
+	same := func(int32) (*chainhash.Hash, error) {
+		return &chainhash.Hash{105, 0}, nil
+	}
+	other := func(int32) (*chainhash.Hash, error) {
+		return &chainhash.Hash{0xee}, nil
+	}
+	missing := func(int32) (*chainhash.Hash, error) {
+		return nil, errors.New("not recorded")
+	}
+	w.coinbaseEnd.checkAnchor(same)
+	w.coinbaseEnd.checkAnchor(missing)
+	require.EqualValues(t, 106, w.coinbaseEnd.endHeight())
+	w.coinbaseEnd.checkAnchor(other)
+	require.EqualValues(t, math.MaxInt32, w.coinbaseEnd.endHeight())
+	w.refreshCoinbaseMaturityEnd(250, time.Unix(times[250], 0))
+	require.Eventually(t, func() bool {
+		return w.coinbaseEnd.endHeight() == 106
+	}, 5*time.Second, 10*time.Millisecond)
+
+	// A search that started before a forget can't store, even if it gets
+	// to it after the forget has finished.
+	gen := w.coinbaseEnd.currentGeneration()
+	w.coinbaseEnd.forget()
+	require.False(t, w.coinbaseEnd.store(gen, 106, chainhash.Hash{105, 0}))
+	require.EqualValues(t, math.MaxInt32, w.coinbaseEnd.endHeight())
+	require.True(t, w.coinbaseEnd.store(
+		w.coinbaseEnd.currentGeneration(), 106, chainhash.Hash{105, 0},
+	))
+
 	// A reorg forgets it: the long depth again until it is found anew.
 	w.coinbaseEnd.forget()
 	require.EqualValues(t, 500, w.CoinbaseMaturity(200))
